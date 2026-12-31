@@ -1,0 +1,103 @@
+name: CogniFlow admission verification (test authority)
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '11,26,41,56 * * * *'
+permissions: {}
+concurrency:
+  group: release-test-admission
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository_id == '1519475332' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      request: ${{ steps.validate.outputs.data }}
+    steps:
+      - name: Fetch only the exact reviewed workflow revision
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch -q --no-tags --depth=1 "https://github.com/GeRe87/cf-release-admission.git" "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Prepare pinned public verifiers
+        run: |
+          set -euo pipefail
+          py=$(find /opt/hostedtoolcache/Python -path '*/3.13.*/x64/bin/python3.13' | sort -V | tail -1)
+          test -x "$py"
+          "$py" -I -m venv "$RUNNER_TEMP/verify"
+          "$RUNNER_TEMP/verify/bin/python" -I -m pip --isolated install --disable-pip-version-check --no-cache-dir --only-binary=:all: --require-hashes --no-deps -r test-requirements.txt
+      - id: validate
+        name: Validate the approved release and current Hub inventory
+        run: '"$RUNNER_TEMP/verify/bin/python" -B roles.py admission check'
+  seal:
+    needs: verify
+    if: github.repository_id == '1519475332' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: test-admission
+    outputs:
+      result: ${{ steps.seal.outputs.data }}
+    steps:
+      - name: Fetch only the exact reviewed workflow revision
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch -q --no-tags --depth=1 "https://github.com/GeRe87/cf-release-admission.git" "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - id: seal
+        name: Sign reconstructed test payload in an isolated job
+        env:
+          CF_REQUEST: ${{ needs.verify.outputs.request }}
+          CF_TEST_SIGNING_KEY: ${{ secrets.CF_TEST_SIGNING_KEY }}
+        run: /usr/bin/python3 -I -B roles.py admission sign
+  compare:
+    needs: seal
+    if: github.repository_id == '1519475332' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch only the exact reviewed workflow revision
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch -q --no-tags --depth=1 "https://github.com/GeRe87/cf-release-admission.git" "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Prepare pinned public verifiers
+        run: |
+          set -euo pipefail
+          py=$(find /opt/hostedtoolcache/Python -path '*/3.13.*/x64/bin/python3.13' | sort -V | tail -1)
+          test -x "$py"
+          "$py" -I -m venv "$RUNNER_TEMP/verify"
+          "$RUNNER_TEMP/verify/bin/python" -I -m pip --isolated install --disable-pip-version-check --no-cache-dir --only-binary=:all: --require-hashes --no-deps -r test-requirements.txt
+      - name: Resolve both profiles in the released launcher and bootstrap resolver
+        env:
+          CF_RESULT: ${{ needs.seal.outputs.result }}
+        run: |
+          "$RUNNER_TEMP/verify/bin/python" -B test_gate.py verify
+          cat report.json
+  publish:
+    needs: [seal, compare]
+    if: github.repository_id == '1519475332' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch only the exact reviewed workflow revision
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch -q --no-tags --depth=1 "https://github.com/GeRe87/cf-release-admission.git" "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Publish only test evidence on the data branch
+        env:
+          CF_RESULT: ${{ needs.seal.outputs.result }}
+          GH_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3 -I -B roles.py admission publish
